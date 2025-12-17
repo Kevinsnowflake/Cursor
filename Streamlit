@@ -1,0 +1,151 @@
+# Import python packages
+import streamlit as st
+from snowflake.snowpark.context import get_active_session
+from snowflake.snowpark.functions import col
+import pandas as pd
+
+
+# Write directly to the app
+st.title("Let's try to find those pesky, missing, BUILD badges!")
+
+# Get the current credentials
+session = get_active_session()
+
+st.divider()
+
+badges_df = session.sql("""SELECT BADGE_ACRO
+                            FROM dr_build_courses.metadata.badge_metadata
+                        """)
+
+captions_df = session.sql("""SELECT DISPLAY_NAME 
+                            FROM dr_build_courses.metadata.badge_metadata
+                        """)
+captions_pd_df = captions_df.to_pandas()
+# st.write(captions_df)
+
+caption_list=list(captions_pd_df.iloc[:,0])
+# st.write(caption_list)
+
+badge_sought = st.radio(
+    "Which badge are they asking about?",
+    badges_df,
+    captions = caption_list,
+    index=None
+)
+
+st.divider()
+
+if badge_sought:
+    sql_statement = """select event_start_date || ' - ' || event_city as EVENT, event_id
+                       from dr_build_courses.regs.build_event where event_badge = 
+                    '""" + badge_sought + "' order by event_id desc"
+
+    events_df = session.sql(sql_statement)
+    events_pd_df=events_df.to_pandas()
+    events = events_pd_df.to_dict("records")
+
+    event_chosen = st.selectbox(
+        'Which ' + badge_sought + ' event do they claim they attended?',
+        options=events,
+        format_func=lambda record: f'{record["EVENT"]}',
+        index=None
+    )
+
+    if event_chosen:
+        event_id = str(event_chosen['EVENT_ID'])
+        st.write("**EVENT DATE/LOCATION:** " + event_chosen['EVENT'])
+        st.write("**EVENT ID:** " + event_id)
+
+        search_opt_contain = st.container(border=True)
+        roster_option_pd_df=pd.DataFrame({"option_name":["See all registrants.", "See all attendees.","Use search values."]}) 
+        search_opt_contain.roster_choice = st.radio('Choose one:',
+            roster_option_pd_df,
+            index=0
+            )
+        # st.write(roster_choice)
+        
+        st.divider()
+        
+
+        roster_sql = """select first_name || ' ' || last_name as name
+                            , email_address as email
+                            , coalesce(attended_day_of,FALSE) as attended
+                            from dr_build_courses.regs.uploaded_roster_rows
+                            where event_id = """ + event_id 
+        roster_df = session.sql(roster_sql)
+        # st.write(roster_sql)
+        
+        if search_opt_contain.roster_choice == 'See all registrants.':
+            st.dataframe(roster_df)
+        elif search_opt_contain.roster_choice == 'See all attendees.':
+            st.dataframe(roster_df[roster_df['attended'] == True])
+        elif search_opt_contain.roster_choice == 'Use search values.':
+            search_opt_contain.email_1 = st.text_input('Enter a full or partial possible email:')
+            search_opt_contain.email_2 = st.text_input('Enter an alternate full or partial possible email:')
+            search_opt_contain.acct_loc = st.text_input('Enter the account locator for greetings or autograder records:')
+            search_opt_contain.name = st.text_input('Enter a full or partial name parts (in order):').replace(" ","%")
+            st.markdown('<span style="font-size: 12px;">*For example, if searching for Jim Jones, you can put **ji jon** or **Jim J**, but not **jones jim**.*<span>', unsafe_allow_html=True)
+            st.divider()
+            greeting_sql = "select * from user_central.raw.reg_reviewed where 1=1 and ("
+            tests_sent_sql = """select step, passed, account_locator 
+                                from DR_BUILD_COURSES.GRADING.GRADER_ACCOUNT_CHECKS_90_DAYS
+                                where badge_acro = '""" +badge_sought+"' and ("
+            tests_passed_sql = """select name, email, dora_step_name as step, passed, account_locator 
+                                from DR_BUILD_COURSES.GRADING.DEVREL_VALID_CHECKS
+                                where badge_acro = '""" +badge_sought +"' and event_id =" +event_id+" and ("
+            less_than_fq_sql = """select passed_steps, goal, badge_acro, name, email, city, event_date
+                               from DR_BUILD_COURSES.GRADING.LESS_THAN_QUALIFIED_LEARNERS
+                               where badge_acro ='""" + badge_sought+ "' and event_id =" + event_id + ' and (';
+            roster_sql += " and ("
+           
+            if search_opt_contain.email_1:
+                roster_sql += "email ilike '%" + search_opt_contain.email_1 + "%' or "
+                greeting_sql += "email ilike '%" + search_opt_contain.email_1 + "%' or "
+                tests_passed_sql += "email ilike '%" + search_opt_contain.email_1 + "%' or "
+                less_than_fq_sql += "email ilike '%" + search_opt_contain.email_1 + "%' or "
+            if search_opt_contain.email_2:
+                roster_sql += "email ilike '%" + search_opt_contain.email_2 + "%' or "
+                greeting_sql += "email ilike '%" + search_opt_contain.email_2 + "%' or "
+                tests_passed_sql += "email ilike '%" + search_opt_contain.email_2 + "%' or "
+                less_than_fq_sql += "email ilike '%" + search_opt_contain.email_2 + "%' or "
+            if search_opt_contain.name:
+                roster_sql += "name ilike '%" + search_opt_contain.name + "%' or "
+                greeting_sql += "fullname ilike '%" + search_opt_contain.name + "%' or "
+                tests_passed_sql += "name ilike '%" + search_opt_contain.name + "%' or "
+                less_than_fq_sql += "name ilike '%" + search_opt_contain.name + "%' or "
+                
+            if search_opt_contain.acct_loc:
+                greeting_sql += "account_locator ='" + search_opt_contain.acct_loc + "' or "
+                tests_sent_sql += "account_locator ='" + search_opt_contain.acct_loc + "' or "
+                tests_passed_sql += "account_locator ='" + search_opt_contain.acct_loc + "' or "
+                less_than_fq_sql += "account_locator ='" + search_opt_contain.acct_loc + "' or "
+                
+            roster_sql += "1=0) and attended_day_of = TRUE"
+            greeting_sql += "1=0)"
+            tests_sent_sql += "1=0) order by step"
+            tests_passed_sql += "1=0) order by dora_step_name"
+            less_than_fq_sql += "1=0)"
+            # st.write(tests_sent_sql)
+
+            st.write('If the learner was marked as being in **ATTENDANCE**, their record will be here:')
+            search_term_df = session.sql(roster_sql)
+            st.dataframe(search_term_df, use_container_width=True)
+
+            st.write('If the learner sent in a **GREETING FUNCTION** using either address entered above it will appear here:')
+            greeting_df = session.sql(greeting_sql)
+            st.dataframe(greeting_df, use_container_width=True)
+
+            st.write('If the learner has run some tests but **NOT ALL REQUIRED TESTS**, they will appear here:')
+            less_than_fq_df = session.sql(less_than_fq_sql)
+            st.dataframe(less_than_fq_df, use_container_width=True)
+
+            st.write('If the learner ran **AUTOGRADER CHECKS that PASSED and were VALID**, they will appear here:')
+            tests_passed_df = session.sql(tests_passed_sql)
+            st.dataframe(tests_passed_df, use_container_width=True)
+
+
+            
+            st.write('If the learner ran **AUTOGRADER CHECKS (RAW)**, they will appear here:')
+            tests_sent_df = session.sql(tests_sent_sql)
+            st.dataframe(tests_sent_df, use_container_width=True)
+
